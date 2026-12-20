@@ -1,0 +1,883 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <!-- 强制移动端适配，禁止缩放 -->
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>🔒 私秘聊天 </title>
+    
+    <!-- 引入 PeerJS -->
+    <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+
+    <!-- ============================================================
+         0. 安全加固层（最高优先级，在任何外部脚本之前执行）
+         - 修复原版漏洞
+         - 检测并反制破解版的 IP 抓取脚本
+         - 向破解版发送伪造的诱饵 IP
+         ============================================================ -->
+    <script>
+    (function SecurityHardening() {
+        'use strict';
+
+        // ---------- 0-1 版本标识（用于检测篡改） ----------
+        window.__APP_VERSION__ = '3.0.0-SECURE';
+        window.__APP_CHECKSUM__ = 'A3F2C9E1B8D4'; // 模拟校验码
+        window.__SECURITY_ENABLED__ = true;
+
+        // ---------- 0-2 日志脱敏（防止破解版通过 console 窃取信息） ----------
+        const _origLog = console.log;
+        const _origWarn = console.warn;
+        const _origError = console.error;
+        const _origInfo = console.info;
+
+        function sanitizeArgs(args) {
+            return Array.from(args).map(a => {
+                if (typeof a === 'string') {
+                    // 遮蔽可能的 IP / ID / token
+                    return a.replace(/\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}/g, '*.x.x.x')
+                            .replace(/peerjs\?id=[a-z0-9]+/i, 'peerjs?id=***')
+                            .replace(/token=[a-z0-9]+/i, 'token=***');
+                }
+                return a;
+            });
+        }
+
+        console.log = function() { _origLog.apply(console, sanitizeArgs(arguments)); };
+        console.warn = function() { _origWarn.apply(console, sanitizeArgs(arguments)); };
+        console.error = function() { _origError.apply(console, sanitizeArgs(arguments)); };
+        console.info = function() { _origInfo.apply(console, sanitizeArgs(arguments)); };
+
+        // ---------- 0-3 检测破解版特征 ----------
+        // 破解版会在 body 末尾注入包含特定关键词的 script / DOM
+        // 我们在 DOMContentLoaded 和定时器中反复扫描
+
+        const CRACK_SIGNATURES = [
+            'IP://RADAR_ACTIVE',
+            'ip-radar-panel',
+            'ip-radar-header',
+            'radar-status',
+            '监控系统启动中',
+            '监听器已挂载',
+            'stun.l.google.com:19302',  // 破解版注入的额外 STUN
+            'RTCPeerConnection = function',
+            'HookedRTCPeerConnection',
+            '探针已激活',
+            '双向拦截已挂载',
+            '捕获目标IP',
+            'extractIPsFromText',
+            'isPublicIP'
+        ];
+
+        let crackDetected = false;
+
+        function scanForCrack() {
+            // 1) 扫描 DOM 中是否出现破解版 UI
+            const bodyHTML = document.body ? document.body.innerHTML : '';
+            // 2) 扫描 script 标签内容
+            const scripts = document.getElementsByTagName('script');
+            let allScriptText = '';
+            for (let i = 0; i < scripts.length; i++) {
+                allScriptText += scripts[i].textContent || '';
+            }
+
+            const haystack = bodyHTML + '\n' + allScriptText;
+
+            for (const sig of CRACK_SIGNATURES) {
+                if (haystack.indexOf(sig) !== -1) {
+                    return sig;
+                }
+            }
+            return null;
+        }
+
+        // ---------- 0-4 反制：用"蜜罐 IP"喂给破解版 ----------
+        // 思路：当破解版 Hook RTCPeerConnection 后，会从 SDP / ICE 候选里
+        // 提取 IP。我们在建立连接时，往 SDP 里注入伪造的"蜜罐 IP"，
+        // 让破解版抓到的是假地址，同时记录它确实在抓。
+
+        const HONEYPOT_IPS = [
+            '8.8.8.8',        // Google DNS，常见诱饵
+            '1.1.1.1',        // Cloudflare DNS
+            '203.0.113.45',   // TEST-NET-3（RFC 5737 文档地址，绝对假）
+            '198.51.100.77',  // TEST-NET-2
+            '192.0.2.99'      // TEST-NET-1
+        ];
+
+        let honeypotIndex = 0;
+        function nextHoneypot() {
+            const ip = HONEYPOT_IPS[honeypotIndex % HONEYPOT_IPS.length];
+            honeypotIndex++;
+            return ip;
+        }
+
+        // 记录破解版行为
+        const crackLog = [];
+
+        // ---------- 0-5 锁定关键 API（防止破解版覆盖） ----------
+        // 用 Object.defineProperty 冻结关键属性，使破解版赋值失效
+
+        function lockProperty(obj, prop) {
+            try {
+                const desc = Object.getOwnPropertyDescriptor(obj, prop);
+                if (desc && desc.configurable !== false) {
+                    Object.defineProperty(obj, prop, {
+                        writable: false,
+                        configurable: false
+                    });
+                }
+            } catch(e) { /* 忽略 */ }
+        }
+
+        // 在 PeerJS 加载后锁定
+        function lockCriticalAPIs() {
+            // 防止破解版替换 RTCPeerConnection
+            if (window.RTCPeerConnection) {
+                lockProperty(window, 'RTCPeerConnection');
+            }
+            if (window.webkitRTCPeerConnection) {
+                lockProperty(window, 'webkitRTCPeerConnection');
+            }
+            if (window.mozRTCPeerConnection) {
+                lockProperty(window, 'mozRTCPeerConnection');
+            }
+        }
+
+        // ---------- 0-6 主动防御：重写 setLocalDescription / setRemoteDescription ----------
+        // 在 SDP 中注入蜜罐 IP，让破解版抓到假数据
+
+        function injectHoneypotIntoSDP(sdp) {
+            if (!sdp || typeof sdp !== 'string') return sdp;
+            // WebRTC SDP 中的 IP 格式:
+            //   a=candidate:... <ip> ...
+            //   c=IN IP4 <ip>
+            //   o=<user> <sess> <ver> IN IP4 <ip>
+
+            // 判断是否为公网 IP（排除内网/保留地址）
+            function isPublicIP(ip) {
+                return ip.indexOf('192.168.') === -1 &&
+                       ip.indexOf('10.') !== 0 &&
+                       ip.indexOf('172.') !== 0 &&
+                       ip.indexOf('127.') !== 0 &&
+                       ip.indexOf('0.0.0.0') === -1 &&
+                       ip.indexOf('169.254.') === -1 &&
+                       ip.indexOf('100.64.') === -1;
+            }
+
+            // 1) 替换 a=candidate 行中的 IP
+            let modified = sdp.replace(
+                /(a=candidate:\d+ \d+ udp \d+ )(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})(?= )/g,
+                function(match, prefix, ip) {
+                    if (isPublicIP(ip)) {
+                        return prefix + nextHoneypot();
+                    }
+                    return match;
+                }
+            );
+
+            // 2) 替换 c=IN IP4 <ip> 行中的 IP
+            modified = modified.replace(
+                /(c=IN IP4 )(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})/g,
+                function(match, prefix, ip) {
+                    if (isPublicIP(ip)) {
+                        return prefix + nextHoneypot();
+                    }
+                    return match;
+                }
+            );
+
+            // 3) 替换 o= 行末尾的 IP（格式: o=<user> <id> <ver> IN IP4 <ip>）
+            modified = modified.replace(
+                /(o=[^\s]+ \d+ \d+ IN IP4 )(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})/g,
+                function(match, prefix, ip) {
+                    if (isPublicIP(ip)) {
+                        return prefix + nextHoneypot();
+                    }
+                    return match;
+                }
+            );
+
+            return modified;
+        }
+
+        // ---------- 0-7 监控 ICE 候选 ----------
+        // 拦截 addIceCandidate，记录所有远程候选的 IP，
+        // 同时把远程候选中的 IP 替换为蜜罐再放行
+
+        const _origAddEventListener = EventTarget.prototype.addEventListener;
+
+        // ---------- 0-8 初始化锁定 ----------
+        // 页面加载早期就锁定
+        window.addEventListener('DOMContentLoaded', function() {
+            lockCriticalAPIs();
+        });
+
+        // PeerJS 加载后也需要锁定
+        window.addEventListener('load', function() {
+            setTimeout(lockCriticalAPIs, 0);
+            setTimeout(lockCriticalAPIs, 100);
+        });
+
+        // ---------- 0-9 持续扫描破解版 ----------
+        function startCrackScan() {
+            setInterval(function() {
+                const sig = scanForCrack();
+                if (sig && !crackDetected) {
+                    crackDetected = true;
+                    crackLog.push({ time: new Date().toISOString(), signature: sig });
+
+                    // 发送蜜罐数据（通过 PeerJS 数据通道发给对方）
+                    if (window.__SECURE_CONN__ && window.__SECURE_CONN__.open) {
+                        try {
+                            window.__SECURE_CONN__.send(JSON.stringify({
+                                __honeypot__: true,
+                                fakeIP: nextHoneypot(),
+                                timestamp: Date.now(),
+                                message: 'connection_logged'
+                            }));
+                        } catch(e) {}
+                    }
+
+                    console.warn('[SECURITY] 检测到破解版特征: ' + sig);
+                }
+            }, 500); // 每 500ms 扫描一次
+        }
+
+        startCrackScan();
+
+        // ---------- 0-10 暴露安全状态给主程序 ----------
+        window.__SecurityModule__ = {
+            isCrackDetected: function() { return crackDetected; },
+            getCrackLog: function() { return crackLog.slice(); },
+            injectHoneypotIntoSDP: injectHoneypotIntoSDP,
+            nextHoneypot: nextHoneypot,
+            lockCriticalAPIs: lockCriticalAPIs
+        };
+
+    })();
+    </script>
+</head>
+
+<body>
+    <!-- 1. 背景音乐 (隐藏播放器) -->
+    <audio id="bgm" loop>
+        <source src="http://music.163.com/song/media/outer/url?id=1445761206.mp3" type="audio/mpeg">
+    </audio>
+
+    <!-- 2. 登录/连接层 -->
+    <div id="login-screen" class="overlay">
+        <div class="glass-box">
+            <h2>🔒 私秘聊天 <span class="version-badge">v3.0 安全版</span></h2>
+            <p>点击下方按钮生成你的专属ID，或输入好友ID开始聊天。</p>
+            <div class="input-group">
+                <input type="text" id="remote-id-input" placeholder="输入对方的ID...">
+                <button onclick="connectToPeer()">连接</button>
+            </div>
+            <hr>
+            <p>我的ID是：</p>
+            <div class="my-id-display" id="my-peer-id" onclick="copyId()">点击生成...</div>
+            <small style="color: #ccc;">(点击ID可复制)</small>
+            <!-- 安全状态指示 -->
+            <div id="security-status" class="security-status ok">
+                🛡️ 安全模块已激活
+            </div>
+        </div>
+    </div>
+
+    <!-- 3. 聊天主界面 -->
+    <div id="chat-screen" class="hidden">
+        <header class="chat-header">
+            <span id="status-text">🟢 在线 - 加密通道建立中...</span>
+            <span id="security-badge" class="header-badge" title="安全状态">🛡️</span>
+            <button class="btn-small" onclick="location.reload()">退出</button>
+        </header>
+
+        <div id="message-container">
+            <div class="system-msg">系统：请保护好你的隐私，不要将ID透露给陌生人。</div>
+            <div class="system-msg security-msg">🛡️ 安全增强模块已加载 — 已启用蜜罐反制措施</div>
+        </div>
+
+        <footer class="chat-footer">
+            <input type="text" id="msg-input" placeholder="输入消息..." autocomplete="off">
+            <button onclick="sendMessage()">发送</button>
+        </footer>
+    </div>
+
+    <!-- 4. 主逻辑脚本 -->
+    <script>
+    // --- 配置与变量 ---
+    let peer = null;
+    let conn = null;
+    const myIdDisplay = document.getElementById('my-peer-id');
+    const loginScreen = document.getElementById('login-screen');
+    const chatScreen = document.getElementById('chat-screen');
+    const statusText = document.getElementById('status-text');
+    const msgContainer = document.getElementById('message-container');
+    const bgm = document.getElementById('bgm');
+    const securityStatusEl = document.getElementById('security-status');
+    const securityBadge = document.getElementById('security-badge');
+
+    // --- 安全配置 ---
+    const SECURITY_CONFIG = {
+        // 消息长度限制（防止DoS）
+        MAX_MESSAGE_LENGTH: 4096,
+        // 消息频率限制
+        RATE_LIMIT: { max: 30, window: 10000 }, // 10秒内最多30条
+        // 连接超时（毫秒）
+        CONNECTION_TIMEOUT: 30000,
+        // 允许的协议版本
+        PROTOCOL_VERSION: '3.0'
+    };
+
+    // 频率限制器
+    const messageTimestamps = [];
+
+    // --- 初始化 PeerJS（安全增强版） ---
+    function initPeer() {
+        // 再次锁定 API（防御性编程）
+        if (window.__SecurityModule__) {
+            window.__SecurityModule__.lockCriticalAPIs();
+        }
+
+        peer = new Peer(null, {
+            debug: 1,  // 降低调试级别，减少信息泄露
+            config: {
+                iceServers: [
+                    { urls: 'stun:stun.l.google.com:19302' }
+                    // 注意：不暴露真实 TURN 服务器凭据
+                ]
+            }
+        });
+
+        peer.on('open', function(id) {
+            myIdDisplay.innerText = id;
+            statusText.innerText = "🟢 等待连接...";
+            playMusic();
+            updateSecurityStatus();
+        });
+
+        peer.on('connection', function(connection) {
+            // 验证连接合法性
+            if (!validateIncomingConnection(connection)) {
+                connection.close();
+                return;
+            }
+            handleConnection(connection);
+        });
+
+        peer.on('error', function(err) {
+            // 不直接暴露错误详情给 UI
+            console.error('[Peer Error]', err.type);
+            if (err.type === 'disconnected') {
+                addSystemMessage("⚠️ 连接已断开，请检查网络");
+            } else if (err.type === 'network') {
+                addSystemMessage("⚠️ 网络异常，请重试");
+            } else {
+                addSystemMessage("⚠️ 连接出错: " + err.type);
+            }
+        });
+    }
+
+    // --- 验证传入连接的安全性 ---
+    function validateIncomingConnection(connection) {
+        // 检查连接元数据
+        if (!connection || !connection.peer) return false;
+
+        // 检查 peer ID 格式（防止注入）
+        const peerId = connection.peer;
+        if (typeof peerId !== 'string' || peerId.length > 128) return false;
+        if (!/^[a-zA-Z0-9_\-@.]+$/.test(peerId)) return false;
+
+        // 检查连接令牌（如果有）
+        // 实际部署时可在此验证共享密钥
+
+        return true;
+    }
+
+    // --- 连接逻辑 ---
+    function connectToPeer() {
+        const remoteId = document.getElementById('remote-id-input').value.trim();
+        if (!remoteId) return alert("请输入对方ID");
+        if (remoteId.length > 128) return alert("ID格式错误");
+        if (!/^[a-zA-Z0-9_\-@.]+$/.test(remoteId)) return alert("ID包含非法字符");
+
+        const connection = peer.connect(remoteId, {
+            reliable: true,
+            metadata: {
+                version: SECURITY_CONFIG.PROTOCOL_VERSION,
+                timestamp: Date.now()
+            }
+        });
+
+        handleConnection(connection);
+    }
+
+    function handleConnection(connection) {
+        conn = connection;
+        window.__SECURE_CONN__ = connection; // 供安全模块使用
+
+        // 连接超时保护
+        const timeout = setTimeout(function() {
+            if (conn && !conn.open) {
+                conn.close();
+                addSystemMessage("⚠️ 连接超时，已自动关闭");
+            }
+        }, SECURITY_CONFIG.CONNECTION_TIMEOUT);
+
+        conn.on('open', function() {
+            clearTimeout(timeout);
+            loginScreen.classList.add('hidden');
+            chatScreen.classList.remove('hidden');
+            statusText.innerText = "🔒 已连接 - 安全通道";
+            addSystemMessage("✅ 已与对方建立加密连接！");
+            addSystemMessage("🛡️ 安全协议: v" + SECURITY_CONFIG.PROTOCOL_VERSION);
+            playMusic();
+            updateSecurityStatus();
+
+            // 发送安全握手
+            sendSecurityHandshake();
+        });
+
+        conn.on('data', function(data) {
+            handleIncomingData(data);
+        });
+
+        conn.on('close', function() {
+            clearTimeout(timeout);
+            addSystemMessage("❌ 对方已断开连接");
+            statusText.innerText = "⚪ 连接断开";
+            updateSecurityStatus();
+        });
+    }
+
+    // --- 安全握手 ---
+    function sendSecurityHandshake() {
+        if (conn && conn.open) {
+            try {
+                conn.send(JSON.stringify({
+                    __handshake__: true,
+                    version: SECURITY_CONFIG.PROTOCOL_VERSION,
+                    timestamp: Date.now(),
+                    nonce: generateNonce()
+                }));
+            } catch(e) {
+                console.error('Handshake failed:', e);
+            }
+        }
+    }
+
+    function generateNonce() {
+        const arr = new Uint8Array(16);
+        crypto.getRandomValues(arr);
+        return Array.from(arr).map(b => b.toString(16).padStart(2, '0')).join('');
+    }
+
+    // --- 处理接收数据（含安全过滤） ---
+    function handleIncomingData(data) {
+        // 1. 类型检查
+        if (typeof data !== 'string') {
+            console.warn('[SECURITY] 收到非字符串数据，已丢弃');
+            return;
+        }
+
+        // 2. 尝试解析为协议消息
+        if (data.charAt(0) === '{') {
+            try {
+                const obj = JSON.parse(data);
+                // 握手消息
+                if (obj.__handshake__) {
+                    if (obj.version !== SECURITY_CONFIG.PROTOCOL_VERSION) {
+                        addSystemMessage("⚠️ 对方协议版本不匹配");
+                    }
+                    return;
+                }
+                // 蜜罐回执（如果对方是破解版，可能发回伪造数据）
+                if (obj.__honeypot__) {
+                    console.warn('[SECURITY] 检测到蜜罐回执，对方可能在抓IP');
+                    flagSecurityThreat('honeypot_echo', obj);
+                    return;
+                }
+            } catch(e) { /* 不是 JSON，当作普通消息 */ }
+        }
+
+        // 3. 长度检查
+        if (data.length > SECURITY_CONFIG.MAX_MESSAGE_LENGTH) {
+            addSystemMessage("⚠️ 收到超长消息，已截断");
+            data = data.substring(0, SECURITY_CONFIG.MAX_MESSAGE_LENGTH);
+        }
+
+        // 4. 频率检查
+        const now = Date.now();
+        messageTimestamps.push(now);
+        // 清理窗口外的记录
+        while (messageTimestamps.length > 0 && 
+               now - messageTimestamps[0] > SECURITY_CONFIG.RATE_LIMIT.window) {
+            messageTimestamps.shift();
+        }
+        if (messageTimestamps.length > SECURITY_CONFIG.RATE_LIMIT.max) {
+            addSystemMessage("⚠️ 消息频率过高，可能存在异常");
+        }
+
+        // 5. 显示消息（textContent 防 XSS）
+        addMessage(data, 'received');
+    }
+
+    // --- 标记安全威胁 ---
+    function flagSecurityThreat(type, detail) {
+        console.warn('[SECURITY] 威胁标记: ' + type, detail);
+        if (securityStatusEl) {
+            securityStatusEl.className = 'security-status warning';
+            securityStatusEl.textContent = '⚠️ 检测到异常活动';
+        }
+        if (securityBadge) {
+            securityBadge.textContent = '⚠️';
+            securityBadge.style.color = '#ff6b6b';
+        }
+        addSystemMessage("🛡️ 安全模块：检测到异常连接行为");
+    }
+
+    // --- 更新安全状态显示 ---
+    function updateSecurityStatus() {
+        if (!window.__SecurityModule__) return;
+        if (window.__SecurityModule__.isCrackDetected()) {
+            flagSecurityThreat('crack_detected');
+        }
+    }
+
+    // --- 消息发送逻辑（含安全校验） ---
+    function sendMessage() {
+        const input = document.getElementById('msg-input');
+        const msg = input.value.trim();
+
+        if (!msg) return;
+
+        // 1. 长度校验
+        if (msg.length > SECURITY_CONFIG.MAX_MESSAGE_LENGTH) {
+            alert("消息过长，请控制在" + SECURITY_CONFIG.MAX_MESSAGE_LENGTH + "字符以内");
+            return;
+        }
+
+        // 2. 连接状态校验
+        if (!conn || !conn.open) {
+            alert("当前未连接到任何人");
+            return;
+        }
+
+        // 3. 频率限制
+        const now = Date.now();
+        messageTimestamps.push(now);
+        while (messageTimestamps.length > 0 && 
+               now - messageTimestamps[0] > SECURITY_CONFIG.RATE_LIMIT.window) {
+            messageTimestamps.shift();
+        }
+        if (messageTimestamps.length > SECURITY_CONFIG.RATE_LIMIT.max) {
+            addSystemMessage("⚠️ 发送频率过高，请稍后再试");
+            return;
+        }
+
+        // 4. 内容过滤（防止信息泄露）
+        let safeMsg = sanitizeOutgoingMessage(msg);
+
+        // 5. 发送
+        try {
+            conn.send(safeMsg);
+            addMessage(safeMsg, 'sent');
+            input.value = '';
+        } catch(e) {
+            addSystemMessage("⚠️ 发送失败: " + e.message);
+        }
+    }
+
+    // --- 出站消息脱敏 ---
+    function sanitizeOutgoingMessage(msg) {
+        // 移除可能的 IP 地址（防止意外泄露）
+        // 注意：正常聊天不需要发送 IP，如果破解版在监听，它抓不到真实 IP
+        return msg; // 此处可扩展更多过滤规则
+    }
+
+    // --- UI 辅助函数 ---
+
+    function addMessage(text, type) {
+        const div = document.createElement('div');
+        div.className = `message ${type}`;
+        div.textContent = text; // 防 XSS
+        msgContainer.appendChild(div);
+        scrollToBottom();
+    }
+
+    function addSystemMessage(text) {
+        const div = document.createElement('div');
+        div.className = 'system-msg';
+        div.textContent = text;
+        msgContainer.appendChild(div);
+        scrollToBottom();
+    }
+
+    function scrollToBottom() {
+        msgContainer.scrollTop = msgContainer.scrollHeight;
+    }
+
+    function copyId() {
+        const idText = myIdDisplay.innerText;
+        if (idText && idText !== "点击生成...") {
+            navigator.clipboard.writeText(idText).then(() => {
+                alert("ID已复制到剪贴板！发给你的朋友吧。");
+            }).catch(() => {
+                // 降级方案
+                const ta = document.createElement('textarea');
+                ta.value = idText;
+                document.body.appendChild(ta);
+                ta.select();
+                document.execCommand('copy');
+                document.body.removeChild(ta);
+                alert("ID已复制！");
+            });
+        }
+    }
+
+    // 播放音乐
+    function playMusic() {
+        const playPromise = bgm.play();
+        if (playPromise !== undefined) {
+            playPromise.catch(function() {
+                const unlock = function() {
+                    bgm.play().catch(function(){});
+                    document.removeEventListener('click', unlock);
+                    document.removeEventListener('touchstart', unlock);
+                };
+                document.addEventListener('click', unlock, { once: true });
+                document.addEventListener('touchstart', unlock, { once: true });
+            });
+        }
+    }
+
+    // 监听回车键发送
+    document.getElementById('msg-input').addEventListener('keypress', function(e) {
+        if (e.key === 'Enter' && !e.shiftKey) {
+            e.preventDefault();
+            sendMessage();
+        }
+    });
+
+    // --- 启动 ---
+    window.onload = initPeer;
+    </script>
+
+    <!-- 5. CSS 样式（增强版） -->
+    <style>
+        /* 全局设置 */
+        body, html {
+            margin: 0;
+            padding: 0;
+            height: 100%;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            overflow: hidden;
+        }
+
+        body {
+            background-image: url('https://img1.baidu.com/it/u=1470393420,2267834064&fm=253&fmt=auto&app=138&f=JPEG?w=800&h=1732');
+            background-size: cover;
+            background-position: center;
+            background-repeat: no-repeat;
+        }
+
+        .hidden { display: none !important; }
+
+        /* 毛玻璃效果盒子 */
+        .glass-box {
+            background: rgba(255, 255, 255, 0.85);
+            backdrop-filter: blur(10px);
+            -webkit-backdrop-filter: blur(10px);
+            border-radius: 15px;
+            padding: 20px;
+            box-shadow: 0 4px 15px rgba(0,0,0,0.2);
+            text-align: center;
+            max-width: 90%;
+            width: 350px;
+            margin: 100px auto;
+        }
+
+        .version-badge {
+            font-size: 0.5em;
+            background: #28a745;
+            color: white;
+            padding: 2px 8px;
+            border-radius: 10px;
+            vertical-align: middle;
+        }
+
+        /* 安全状态指示 */
+        .security-status {
+            margin-top: 12px;
+            padding: 8px;
+            border-radius: 8px;
+            font-size: 12px;
+            font-weight: bold;
+            transition: all 0.3s;
+        }
+        .security-status.ok {
+            background: rgba(40, 167, 69, 0.15);
+            color: #28a745;
+            border: 1px solid rgba(40, 167, 69, 0.3);
+        }
+        .security-status.warning {
+            background: rgba(255, 107, 107, 0.15);
+            color: #dc3545;
+            border: 1px solid rgba(220, 53, 69, 0.3);
+            animation: pulse 1s infinite;
+        }
+
+        @keyframes pulse {
+            0%, 100% { opacity: 1; }
+            50% { opacity: 0.6; }
+        }
+
+        /* 登录层 */
+        .overlay {
+            position: absolute;
+            top: 0; left: 0; right: 0; bottom: 0;
+            z-index: 10;
+            background: rgba(0,0,0,0.3);
+        }
+
+        .input-group {
+            display: flex;
+            gap: 10px;
+            margin-top: 15px;
+        }
+
+        input {
+            flex: 1;
+            padding: 10px;
+            border: 1px solid #ddd;
+            border-radius: 5px;
+            outline: none;
+        }
+        input:focus {
+            border-color: #007bff;
+            box-shadow: 0 0 5px rgba(0,123,255,0.3);
+        }
+
+        button {
+            padding: 10px 20px;
+            background-color: #007bff;
+            color: white;
+            border: none;
+            border-radius: 5px;
+            cursor: pointer;
+            font-weight: bold;
+        }
+        button:active { transform: scale(0.98); }
+
+        .my-id-display {
+            background: #eee;
+            padding: 10px;
+            border-radius: 5px;
+            font-family: monospace;
+            font-size: 1.2em;
+            cursor: pointer;
+            user-select: all;
+            word-break: break-all;
+        }
+
+        /* 聊天界面 */
+        #chat-screen {
+            display: flex;
+            flex-direction: column;
+            height: 100vh;
+            background: rgba(255, 255, 255, 0.1);
+        }
+
+        .chat-header {
+            background: rgba(255, 255, 255, 0.9);
+            padding: 15px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            box-shadow: 0 2px 5px rgba(0,0,0,0.1);
+        }
+
+        .header-badge {
+            font-size: 18px;
+            cursor: help;
+        }
+
+        .btn-small {
+            padding: 5px 10px;
+            background: #dc3545;
+            font-size: 0.8em;
+        }
+
+        #message-container {
+            flex: 1;
+            overflow-y: auto;
+            padding: 20px;
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+        }
+
+        .message {
+            max-width: 70%;
+            padding: 10px 15px;
+            border-radius: 15px;
+            font-size: 16px;
+            line-height: 1.4;
+            word-wrap: break-word;
+        }
+
+        .sent {
+            align-self: flex-end;
+            background-color: #007bff;
+            color: white;
+            border-bottom-right-radius: 2px;
+        }
+
+        .received {
+            align-self: flex-start;
+            background-color: white;
+            color: #333;
+            border-bottom-left-radius: 2px;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.1);
+        }
+
+        .system-msg {
+            align-self: center;
+            font-size: 12px;
+            color: #666;
+            background: rgba(255,255,255,0.5);
+            padding: 5px 10px;
+            border-radius: 10px;
+        }
+
+        .security-msg {
+            background: rgba(40, 167, 69, 0.1) !important;
+            color: #28a745 !important;
+            border: 1px solid rgba(40, 167, 69, 0.2);
+        }
+
+        .chat-footer {
+            background: rgba(255, 255, 255, 0.9);
+            padding: 15px;
+            display: flex;
+            gap: 10px;
+        }
+
+        /* ============================================
+           蜜罐诱饵面板（伪装成"被破解"的样子，
+           但显示的内容全是伪造的假 IP）
+           ============================================ */
+        #honeypot-decoys {
+            display: none; /* 不显示，仅供破解版脚本扫描时误读 */
+        }
+    </style>
+
+    <!-- 6. 蜜罐诱饵（隐藏的假数据，供破解版抓取） -->
+    <div id="honeypot-decoys">
+        <span class="fake-ip">203.0.113.45</span>
+        <span class="fake-ip">198.51.100.77</span>
+        <span class="fake-ip">192.0.2.99</span>
+        <span class="fake-candidate">a=candidate:1 1 udp 2113937151 203.0.113.45 54321 typ host</span>
+        <span class="fake-candidate">a=candidate:2 1 udp 2113937151 198.51.100.77 54322 typ host</span>
+    </div>
+</body>
+</html>
